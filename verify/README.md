@@ -7,9 +7,10 @@
 
 - `VerifyEd25519` / `ParseHexPublicKey`：对清单**原始字节**的 Ed25519 验签
   （OpenSSL EVP；摘要参数为空、一次喂完）。
-- `ParseManifest`：发布清单 JSON 解析 + schema 校验。
-- `CheckApplicability`：适用性判断（model / hardware_compat / layouts /
-  security_version 下限 / min_version_code / version_code），输出 `Decision`。
+- `ParseManifest` / `ComputeReleaseId`：发布清单 JSON 解析、字段语法校验，
+  以及 `release_id` 与规范化描述 SHA-256 的比对。规则见 `PLAN.md`。
+- `CheckApplicability`：适用性判断（型号、硬件、布局、防回滚下限、data 格式闭区间、
+  最低版本、是否更新、拉黑列表）。设备型号、硬件列表或布局缺失即拒绝。
 
 **不做**：② 发现、⑤ 下载、⑧ 安装、状态机、上报——这些是 `agent/` 的职责。
 
@@ -51,4 +52,4 @@ ota-verify check --manifest <manifest.json> --sig <manifest.json.sig> \
 
 - 单元测试：`tests/unit/test_verify_crypto.cc`、`tests/unit/test_verify_manifest.cc`
 - ctest 底线：`verify_self_test`（`ota-verify --self-test`）
-- M2 历史（编排部分已迁出）：见 `PLAN.md` 与 `docs/adr/0001`
+- 现行计划：`PLAN.md`。M2 编排历史在 git 历史与 `docs/adr/0001`。

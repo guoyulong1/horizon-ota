@@ -1,171 +1,61 @@
-# M2 计划：verify → OTA 代理
+# verify
 
-> **2026-11 更新（已被拆分取代）**：按 `docs/adr/0001`，本目录已收缩为纯验签库
-> （`crypto.*` / `manifest.*` + `ota-verify` CLI）；原计划中的编排部分
-> （config / fetch / download / state / agent / CLI）整体迁至 `agent/`。
-> 下文的模块结构与交付物以 `verify/README.md` 与 `agent/README.md` 为准，
-> 本文仅作 M2 历史记录。
+> 2026-11 的 M2 代理计划已按 `docs/adr/0001` 迁出。旧正文在 git 历史里，不再作为现行计划。
+> 现行契约：`docs/adr/0001`、`docs/OTA.md` 2.1 / 2.3 / 3.5、本文件。
 
+纯函数库：Ed25519 验签、发布清单解析、适用性判断。无网络、无下载、无状态机，不依赖 fsd API。
 
-> 对应 `docs/OTA.md` 第 6 章 M2。目标：把 M1 的 `ota-fetch` 扩展成设备端 **OTA 代理**。**安装/确认/回滚的具体实现留给 M3**，但状态机的 phase 枚举在 M2 一次补全。
+## 程序
 
-## 依赖与边界
+- `VerifyEd25519`：对清单原始字节验签。摘要参数为空，一次喂完。签名必须是 64 字节。
+- `ota-verify check` 只做这件事。退出码 0 只表示签名有效。公钥由调用者传入，不是设备信任锚。
+- `ota-verify --self-test` 在进程内生成密钥并签名，不链接 `pack`。
+- 解析和适用性只走库。`agent` 在验签通过之后调用。
+- 验签 API 仍是一把公钥。多公钥是「任意一把」还是 M-of-N，等轮换时再定。
 
-- 设备端：链接 `fsd`（`HttpClient` / `SecureDownloader`）+ OpenSSL + nlohmann。
-- **不依赖 pack**（发布端）。
-- 不修改 fsd 的公开语义；只**新增**向后兼容的进度回调（见 §6）。
+## 解析
 
-## 模块结构（verify/）
+`ParseManifest` 拒绝：原文超过 64 KiB、重复键、JSON `null`、浮点数、非 ASCII 对象键、`schema_version` 不是 1。
 
-```
-verify/
-├── CMakeLists.txt
-├── src/
-│   ├── crypto.h/.cc        # Ed25519 验签（已有）
-│   ├── manifest.h/.cc      # 解析 + schema 校验 + 适用性 → DownloadPlan（纯函数）
-│   ├── fetch.h/.cc         # HttpClient 封装：取清单/签名/通道指针（无摘要）
-│   ├── download.h/.cc      # SecureDownloader 编排：逐组件、进度、重试、sync
-│   ├── config.h/.cc        # 设备配置
-│   ├── state_store.h/.cc   # state.json 原子持久化
-│   ├── report.h/.cc        # 上报接口（M2 写日志，预留 check-in）
-│   ├── agent.h/.cc         # 状态机
-│   └── ota_agent.cc        # ota-agent CLI 入口
-└── README.md
-```
+- `release_id` 恰好 64 位小写十六进制，且等于下面的规范化 SHA-256。
+- `sha256` 恰好 64 位小写十六进制。`size` 大于 0。是否超过分区容量由 `agent` 判断，库不做。
+- `version` 为 `主.次.修订`，每段无前导零，单独的 `0` 可以。`created_at` 为真实的 `YYYY-MM-DDThh:mm:ssZ`（无闰秒）。
+- `model` 匹配 `[A-Za-z0-9._+-]{1,64}`。hardware id 匹配 `[A-Za-z0-9._+,-]{1,64}`。`hardware_compat` 必填、非空、无重复。
+- `install` 必填。`mode` 只允许 `download-only`、`reboot-required`、`immediate`。`layouts` 只允许 `ab` 和 `recovery`，至少一项、无重复。`window` 若出现，形式为 `HH:MM-HH:MM`，否则省略。`reboot_delay_seconds` 若出现，必须 ≥ 0。
+- `version_code`、`security_version`、`min_version_code`、`min_data_schema_version` 均 ≥ 0。`data_schema_version` 大于 0 时必须 ≥ `min_data_schema_version`；缺省或 0 表示不设上限。
+- 不认识的附加字段不参与适用性判断，但进入 `release_id`。
 
-**只保留一个可执行文件 `ota-agent`**（原 `ota-fetch` 的能力并入 `ota-agent check --once`）：
+## release_id
 
-```
-ota-agent check [--once] [--config <json>]
-ota-agent status [--config <json>]
-```
+规范化描述去掉顶层 `release_id` 和 `created_at`，其余字段全部纳入。`min_version_code` 与 `min_data_schema_version` 缺省按 0 写入；`data_schema_version` 缺省或为 0 时省略。
 
-## 状态机（phase 枚举在 M2 一次补全）
+对象键递归按 ASCII 字节序排列。`hardware_compat` 和 `layouts` 按字节序排序。`components` 按 `name` 排序。其余数组保持文件中的顺序。整数为十进制、无前导零、无指数。字符串为 UTF-8，只转义引号、反斜杠和 `U+0000`–`U+001F`（`\u00xx`）。输出无空白。`ComputeReleaseId` 与 `ParseManifest` 使用同一实现。`pack` 另行实现，不链接本库。
 
-```
-Idle → Checking(②) → FetchingManifest(③) → Downloading(⑤/⑥)
-     → Downloaded(⑦复核) → [M3] Waiting → Installing → PendingReboot
-     → TrialBoot → Confirmed / RolledBack
-```
+签名覆盖清单文件的原始字节。`release_id` 只标识规范化内容。
 
-| phase | M2 | 说明 |
-|---|---|---|
-| `idle` | ✅ | 空闲 |
-| `checking` | ✅ | ② 发现 |
-| `fetching_manifest` | ✅ | ③ 取清单 + 验签 + 解析 |
-| `downloading` | ✅ | ⑤ 逐组件下载（fsd 内部 ⑥ 校验） |
-| `downloaded` | ✅ | ⑦ 最小复核完成，等待安装（M3） |
-| `waiting` | 占位 | 等待安装条件/时间窗（M3） |
-| `installing` | 占位 | ⑧ 安装（M3） |
-| `pending_reboot` | 占位 | 已提交待重启（M3） |
-| `trial_boot` | 占位 | ⑨ 试启动（M3） |
-| `confirmed` | 占位 | 已确认（M3） |
-| `rolled_back` | 占位 | 已回滚（M3） |
-| `error` | ✅ | 失败 |
+## 组件与路径
 
-M2 在 `downloaded` 后上报并结束；其余 phase 已定义但不会到达。
+数组非空。`name` 不重复，匹配 `[A-Za-z0-9._+-]{1,64}`。`target` 只允许 `boot` 和 `rootfs`。`path` 为 `files/` 加一段 `[A-Za-z0-9._+-]{1,128}`，段不能是 `.` 或 `..`。
 
-## ② 发现：M2 只做静态通道轮询（**会被替换**）
+不要求 `kernel` / `dtb` / `rootfs` 齐全，不拒绝其他名字，不检查名字与 `target` 的对应。哪种升级方式要哪些包尚未确定，确定后再写成拒绝表。
 
-> **明确标注**：M2 只实现「静态通道轮询（方案 A）」：`GET channels/<channel>/<model>/manifest.json`（可选 `If-None-Match`）。`docs/OTA.md` 第 3 章已规划 B（check-in API）/C（MQTT）/D，M5 会按计划替换 ② 这一层。代码里把 ② 抽成 `Discovery` 接口，后续只替换实现。
+设备下载地址由 `agent` 拼：`{base_url}/releases/{model}/{version}/{release_id}/{path}`。型号、版本和 `release_id` 取已验签清单里的值。
 
-## 一次运行的流程（`ota-agent check --once`）
+## 适用性
 
-1. 读配置。
-2. ① 前置检查（时间/网络/空间；M2 简化）。
-3. ② 发现（静态轮询）→ 清单地址 / 无更新。
-4. ③ 取清单 + 签名 → 验签 → 解析 → schema 校验。
-5. ④ 适用性判断（model / hardware_compat / layouts / security_version 下限 / min_version_code / version_code / 拉黑）。
-6. 提高防回滚下限（M2 写 `state.json.security_version_floor`；U-Boot env 留 M3）。
-7. ⑤ 逐组件下载（`SecureDownloader`，清单哈希/大小/续传/进度回调）。
-8. ⑦ 下载后复核（文件存在 + 哈希）。
-9. 写 `state.json`（`phase=downloaded`）。
-10. 上报 `downloaded`（M2 写日志）。
-11. 清理旧暂存（保留当前 release）。
+`CheckApplicability` 在 `schema_version` 不是 1 时拒绝，然后按 `docs/OTA.md` 3.5：
 
-## 配置（JSON 示例）
+1. 型号一致。设备型号为空即拒绝。
+2. 硬件列表有交集。任一侧为空即拒绝。
+3. `layouts` 包含本机布局。未提供布局即拒绝。
+4. `security_version` ≥ 下限。相等可以通过。
+5. 本机 `current_data_schema` 落在 `[min_data_schema_version, data_schema_version]`。上限为 0 时不设上限。
+6. 设备 `version_code` ≥ `min_version_code`。
+7. 清单 `version_code` 大于设备 `version_code`。
+8. `release_id` 不在调用方传入的拉黑列表里。
 
-```json
-{
-  "base_url": "https://ota.example.com",
-  "model": "demo-board",
-  "channel": "beta",
-  "layout": "ab",
-  "staging_dir": "/data/ota/staging",
-  "state_file": "/data/ota/state.json",
-  "pubkey_hex": "<64 hex>",
-  "ca_file": "/etc/ota/ca.pem",
-  "version_code": 10202,
-  "hardware_compat": ["example,demo-board"],
-  "security_version_floor": 5
-}
-```
+拉黑列表的落盘、data 分区里的真实格式号、防回滚下限的提高，都是 `agent` 的事。库不写状态。下限只用来比较，不在适用性通过后提高。
 
-地址/密钥/CA 走配置或环境变量，不写死、不入库。
+## 尚未跟随的调用方
 
-## fsd 进度回调：最优分层（两级）
-
-**结论：传输层与编排层各加一个回调，语义不同、各有用处。**
-
-1. **传输层** `HttpRequest`：
-   ```cpp
-   std::function<void(std::uint64_t received, std::uint64_t total)> on_progress;
-   ```
-   字节级进度，直接挂在 curl 的 `XFERINFO` 上。`HttpClient` 的独立用途（取清单/签名）也能用。
-
-2. **编排层** `DownloadOptions`：
-   ```cpp
-   struct DownloadProgress {
-     std::string package_name;
-     std::uint64_t received;
-     std::uint64_t total;
-   };
-   std::function<void(const DownloadProgress&)> on_progress;
-   ```
-   `SecureDownloader` 内部把 1 的字节回调包装成 2，并补上 `package_name`。
-
-3. **Agent** 订阅 2，聚合成 release 级进度（组件 + 整体）。
-
-**为什么不在单层**：只有字节级，agent 得自己维护「哪个组件」的上下文；只有语义级，`HttpClient` 的独立用途就拿不到进度。两级各司其职。
-**为什么用 `std::function`**：fsd 风格简洁、进度是单一事件；将来若要 `OnRetry`/`OnRedirect` 等，再升级为观察者接口。
-
-## 状态持久化（phase 完整）
-
-`state.json`：
-
-```json
-{
-  "schema": 1,
-  "phase": "idle|checking|fetching_manifest|downloading|downloaded|waiting|installing|pending_reboot|trial_boot|confirmed|rolled_back|error",
-  "release_id": "…",
-  "last_error": "…",
-  "retry": 0,
-  "security_version_floor": 5
-}
-```
-
-原子写（`.tmp` + rename），掉电不写坏。
-
-## 错误与重试
-
-- 网络类：`--once` 记录并退出非零；常驻模式（M3）再加退避。
-- 验签/校验失败：不重试，记 `release_id` 拉黑。
-- 错误码沿用 fsd `ErrorCode`。
-
-## 可测试性（配合另一智能体的 gtest）
-
-- `manifest`（解析 + 适用性）设计为**纯函数**，输入 JSON，输出 `DownloadPlan` 或错误。
-- `agent` 通过接口注入 `Discovery` / `Fetch` / `Download`，便于 fake 测状态机。
-
-## 交付物
-
-- `verify/` 模块化重构 + `ota-agent`（唯一可执行文件）。
-- fsd 两级进度回调（向后兼容）。
-- `verify/README.md` 更新。
-
-## 已确认
-
-1. ota-fetch 合并进 ota-agent（唯一工具）。
-2. M2 只做静态轮询，代码抽成 `Discovery` 接口，明确后续会替换。
-3. 状态机 phase 一次补全（含 M3 占位）。
-4. fsd 进度回调采用两级（传输层 `HttpRequest` + 编排层 `DownloadOptions`）。
+`pack` 仍把 `release_id` 写成组件哈希的前 12 位，并把 `release_id` 编进 `path`，还会写出 `"window": null`。`agent` 仍把 `path` 直接接在 `base_url` 后面，并在适用性通过后抬高 `security_version_floor`。这些清单过不了现在的 `ParseManifest`。跟随改动不在本库这一轮里。
