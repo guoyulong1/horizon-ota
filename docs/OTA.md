@@ -222,14 +222,14 @@ stateDiagram-v2
 | `version` | `主.次.修订` | `1.2.3` | 给人看，来自 git tag |
 | `version_code` | 单调递增整数（uint64），由 CI 发布库分配 | `10203` | 设备端比较新旧，免解析字符串 |
 | `security_version` | 单调递增整数 | `5` | 防回滚 |
-| `release_id` | 规范化清单描述的 SHA-256，至少 128 bit | `9f2c1d7a4b6e5c8d0a1f3e7b2c9d4a6f` | 唯一标识一次构建，也是下载地址的一部分 |
+| `release_id` | 规范化清单描述的完整 SHA-256，64 位小写十六进制，不截断 | 64 位小写十六进制 | 唯一标识一次构建，也是下载地址的一部分 |
 
 四条规则：
 
 - 已发布的 `version`、`version_code` 不能复用。改了任何一行代码，组件哈希变了，`release_id` 就变了，不会和旧包混在一起。
 - **`version_code` 不要用语义化版本的算术公式推导**：`主×10000 + 次×100 + 修订` 会让 `1.100.0` 与 `2.0.0` 算出同一个 `20000`，预发布版本也无法区分。由 CI 的发布数据库分配单调递增整数、发布后不复用；`version` 只负责展示。
 - CI 打包前检查新版本的 `version_code` 必须大于 stable 通道当前值，防止误发布「降级」版本。
-- `release_id` 必须覆盖**所有会影响安装行为的字段**，否则两个组件相同但安装策略不同的发布会撞出同一个 ID，破坏「同一地址内容永远不变」。定义 `release_id = SHA-256(canonical_release_descriptor)`：`canonical_release_descriptor` 是清单去掉 `release_id` 与签名字段后，对所有参与升级决策的字段做规范化编码（对象键排序、数字/字符串统一编码、数组按语义定序）；`schema_version`、`min_version_code`、`data_schema_version`、`min_data_schema_version`、`install.*`、`components[].*` 全都要纳入，不要手工维护一张易漏的字段清单。分辨率至少 128 bit：12 位十六进制只有 48 bit，长期仓库没有必要省这点长度。
+- `release_id` 必须覆盖**所有会影响安装行为的字段**，否则两个组件相同但安装策略不同的发布会撞出同一个 ID，破坏「同一地址内容永远不变」。它是规范化描述的完整 SHA-256，固定 64 位小写十六进制，不截断。12 位十六进制只有 48 bit，不够用。规范化描述去掉顶层 `release_id` 和 `created_at`（打包时间不参与身份），其余字段全部纳入，包括以后新增的字段，不手写一张允许字段清单。`min_version_code` 与 `min_data_schema_version` 缺省按 0 写入；`data_schema_version` 缺省或为 0 时省略（不设上限）。对象键递归按 ASCII 字节序排列，非 ASCII 键拒绝。`hardware_compat` 与 `layouts` 按字节序排序，重复项在解析时拒绝。`components` 按 `name` 排序。其余数组保持文件中的顺序。整数为十进制、无前导零、无指数。字符串为 UTF-8，只转义引号、反斜杠和 U+0000–U+001F（`\u00xx`）。输出无空白。签名仍覆盖清单文件的原始字节。
 
 ### 2.2 打包契约
 
@@ -286,15 +286,15 @@ stateDiagram-v2
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `name` | 字符串 | 组件名：`kernel`、`dtb`、`rootfs`。安装器按它决定怎么写 |
-| `path` | 字符串 | 组件在 OTA 服务器上的路径，**相对服务器根目录** |
+| `name` | 字符串 | 组件名。字符集见下方严格校验。哪种升级方式要哪些名字尚未冻结，验签库不按固定三件套拒绝 |
+| `path` | 字符串 | 组件在该 release 目录下的相对路径，形如 `files/Image`。设备地址是 `{base_url}/releases/{model}/{version}/{release_id}/{path}` |
 | `sha256` | 字符串 | 组件的 SHA-256，小写十六进制，64 位 |
 | `size` | 整数 | 组件的字节数 |
 | `target` | 字符串 | 写入目标：`boot`（按文件拷贝）或 `rootfs`（整分区写入） |
 
 **设计要点**
 
-- **`path` 用相对路径，不用完整 URL。** 设备端用自己配置的服务器地址拼出完整地址。同一份签名清单可以放在任何域名下（测试/生产/内网镜像），不需要为每个环境重新签名。拼出的地址仍要经 HTTPS 校验。
+- **`path` 用 release 目录内的相对路径，不用完整 URL，也不把 `release_id` 写进路径。** 否则身份哈希要覆盖一条含有自身的路径，无法计算。设备端用清单里的型号、版本和 `release_id` 拼出 `{base_url}/releases/{model}/{version}/{release_id}/{path}`。同一份签名清单可以放在任何域名下（测试/生产/内网镜像），不需要为每个环境重新签名。拼出的地址仍要经 HTTPS 校验。
 - **`min_version_code` 与 `security_version` 是两件事。** 前者是「升级路径」（不允许跳过中间版本），后者是「防回滚」（拒绝旧清单）。混成一个字段就无法正确判断。
 
   | 设备状态 | 判定 | 结果 |
@@ -312,15 +312,15 @@ stateDiagram-v2
 | 校验项 | 约束 |
 |---|---|
 | `schema_version` | 必须是设备支持的版本；主版本不认识直接拒绝 |
-| `release_id` | 长度与字符集固定（小写十六进制） |
+| `release_id` | 恰好 64 位小写十六进制，且等于本节定义的规范化 SHA-256 |
 | `sha256` | 恰好 64 位小写十六进制 |
-| `size` | 大于 0，且不超过目标分区与配置上限 |
-| `components` | 必需组件（`kernel`/`dtb`/`rootfs`）齐全，`name` 不重复 |
+| `size` | 大于 0。是否超过目标分区由代理在知道分区大小后判断 |
+| `components` | 数组非空；`name` 不重复，且匹配 `[A-Za-z0-9._+-]{1,64}`。不按固定三件套拒绝 |
 | `target` | 只允许 `boot` / `rootfs` 两个枚举值 |
-| `path` | 只能是相对路径：拒绝绝对路径、`..`、带 scheme/host 的 URL、百分号编码绕过；拼出的地址仍以设备配置的服务器为前缀 |
-| JSON | 拒绝重复键（不同解析器对重复键取值不一致，会让两端对同一份清单理解不同）、非法类型、超长字段 |
+| `path` | `files/` 加一段 `[A-Za-z0-9._+-]{1,128}`，段不能是 `.` 或 `..` |
+| JSON | 原文超过 64 KiB 即拒绝。拒绝重复键、`null`、浮点数、非 ASCII 对象键 |
 
-**`name`/`target` 不能变成任意写入路径。** 安装器自己维护「组件名 → 非活动槽分区」的固定映射：`kernel`/`dtb` → 非活动 boot 槽，`rootfs` → 非活动 rootfs 槽，其余名字一律拒绝。清单里的 `target` 只用来确认组件类别，绝不能当块设备路径或目录路径使用。
+**`name`/`target` 不能变成任意写入路径。** `target` 只标明类别（`boot` 或 `rootfs`），不能当块设备路径。组件名不是写入路径。哪一种升级方式必须携带哪些组件，等该方式确定后再规定；在此之前验签库只检查名字、目标和路径的形状。
 
 **`data_schema_version` 与 `min_data_schema_version`**：新固件能读的 data 格式是一个闭区间 `[min_data_schema_version, data_schema_version]`——`min_data_schema_version` 是能读的最旧格式，`data_schema_version` 是能读、也愿意写入的最新格式（不会写一个自己读不了的格式）。设备判据：本机当前 data 格式必须落在这个区间内（`min_data_schema_version ≤ current ≤ data_schema_version`），否则拒绝安装——只检查下界会漏掉「当前数据比固件能读的还新」。字段缺省 0 按宽松语义处理（0 即最小、`data_schema_version` 缺省视为不设上限），发布端应显式填写。当前格式的来源与原子维护见 4.8 的 data 分区。
 
@@ -505,7 +505,7 @@ sequenceDiagram
 
 ### 3.5 设备侧适用性筛选
 
-按顺序逐项检查，任何一项不通过就停止、不下载：
+按顺序逐项检查，任何一项不通过就停止、不下载。设备型号、硬件兼容列表或本机布局缺失，对应项直接不通过：
 
 | 顺序 | 检查 | 不通过时的含义 |
 |---|---|---|

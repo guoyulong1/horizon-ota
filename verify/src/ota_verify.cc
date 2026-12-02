@@ -128,7 +128,7 @@ bool SignEd25519(const std::string& raw_private_key, const std::string& data,
 std::string SampleManifestJson() {
   return R"({
   "schema_version": 1,
-  "release_id": "self-test-0001",
+  "release_id": "0000000000000000000000000000000000000000000000000000000000000000",
   "version": "1.2.3",
   "version_code": 10203,
   "security_version": 5,
@@ -178,7 +178,19 @@ int RunSelfTest() {
   Expect(GenerateEd25519Key(&raw_public, &raw_private),
          "generate ed25519 keypair", &failures);
 
-  const std::string manifest = SampleManifestJson();
+  const std::string manifest_template = SampleManifestJson();
+  std::string release_id;
+  std::string release_error;
+  std::string manifest = manifest_template;
+  if (Expect(ota::ComputeReleaseId(manifest_template, &release_id, &release_error),
+             "compute sample release id", &failures)) {
+    const std::string placeholder(64, '0');
+    const auto placeholder_at = manifest.find(placeholder);
+    if (Expect(placeholder_at != std::string::npos, "sample release id placeholder",
+               &failures)) {
+      manifest.replace(placeholder_at, placeholder.size(), release_id);
+    }
+  }
   std::string signature;
   if (Expect(SignEd25519(raw_private, manifest, &signature),
              "sign sample manifest", &failures)) {
@@ -210,12 +222,13 @@ int RunSelfTest() {
   std::string error;
   if (Expect(ota::ParseManifest(manifest, &parsed, &error),
              "parse sample manifest", &failures)) {
-    Expect(parsed.release_id == "self-test-0001" &&
+    Expect(parsed.release_id == release_id &&
                parsed.version_code == 10203 &&
                parsed.security_version == 5 &&
                parsed.install_mode == "reboot-required" &&
                parsed.components.size() == 1U &&
-               parsed.components[0].name == "kernel",
+               parsed.components[0].name == "kernel" &&
+               parsed.components[0].path == "files/Image",
            "parsed manifest fields", &failures);
     Expect(ota::CheckApplicability(parsed, SelfTestDevice()).accepted,
            "applicability accepted", &failures);
